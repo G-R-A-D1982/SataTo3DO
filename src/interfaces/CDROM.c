@@ -18,6 +18,7 @@ bool CDROM_Host_loop(device_s *dev)
     switch(dev->state) {
       case EJECTING:
         check_eject(dev->dev_addr);
+        return true;
       case MOUNTED:
         check_speed(dev->dev_addr);
         check_block(dev->dev_addr);
@@ -49,6 +50,7 @@ static void cd_probe_failed(uint8_t dev_addr) {
     if (dev->dev_addr == dev_addr) {
       dev->cdProbePending = false;
       dev->cdMediaReady = false;
+      dev->cdNoMediumClosed = false;
       break;
     }
   }
@@ -61,12 +63,26 @@ extern volatile bool has_subQ;
 
 static bool command_complete_cb(uint8_t dev_addr, msc_cbw_t const* cbw, msc_csw_t const* csw) {
   device_s *dev = getDevice(dev_addr);
-  if (csw->status != MSC_CSW_STATUS_GOOD) {
-    set3doDriveError();
-    dev->cdEjectPending = false;
+  if (dev == NULL) {
+    usb_cmd_on_going = false;
+    return false;
   }
-  dev->tray_open = !dev->tray_open;
+  bool const success = csw->status == MSC_CSW_STATUS_GOOD;
+  dev->cdTrayCommandPending = false;
+  if (success) {
+    dev->tray_open = dev->cdEjectPending;
+    set3doCDReady(dev_addr, false);
+    dev->cdProbePending = false;
+    dev->cdMediaReady = false;
+    dev->cdReadyKnown = false;
+    dev->cdLastReady = false;
+  } else {
+    set3doDriveError();
+  }
+  dev->cdEjectPending = false;
   usb_cmd_on_going = false;
+  mediaInterrupt();
+  return success;
 }
 
 void wakeUpCDRom(uint8_t dev_addr, uint8_t lun) {
@@ -79,7 +95,9 @@ bool CDROM_ExecuteEject(uint8_t dev_addr) {
   LOG_SATA("Eject CDROM %d\n", dev->tray_open);
   if (!dev->canBeLoaded && !dev->canBeEjected) {
     LOG_SATA("Can not load or eject\n");
+    usb_cmd_on_going = false;
     dev->cdEjectPending = false;
+    dev->cdTrayCommandPending = false;
     dev->cdReadyKnown = false;
     dev->cdLastReady = false;
     set3doCDReady(dev_addr, false);
@@ -98,11 +116,19 @@ bool CDROM_ExecuteEject(uint8_t dev_addr) {
   }
 
   dev->cdEjectPending = !dev->tray_open;
+  dev->cdTrayCommandPending = true;
+  dev->cdNoMediumClosed = false;
   if ( !tuh_msc_start_stop(dev->dev_addr, dev->lun, dev->tray_open, true, command_complete_cb)) {
     LOG_SATA("Got error while eject command\n");
+    usb_cmd_on_going = false;
     dev->cdEjectPending = false;
+    dev->cdTrayCommandPending = false;
   }
   else {
+    dev->cdProbePending = false;
+    dev->cdMediaReady = false;
+    dev->cdReadyKnown = false;
+    dev->cdLastReady = false;
     set3doCDReady(dev_addr, false);
     set3doDriveMounted(dev_addr, false);
     return true;
@@ -268,7 +294,7 @@ static bool read_toc_light_complete_cb(uint8_t dev_addr, msc_cbw_t const* cbw, m
   LOG_SATA("First %d, last %d nbTrack %d\n", dev->rawImage.first_track, dev->rawImage.last_track, dev->rawImage.nb_track);
 
   if (dev->rawImage.nb_track > 1) {
-    if (!tuh_msc_read_toc(dev_addr, cbw->lun, readBuffer, 1, 0, dev->rawImage.nb_track-1, read_toc_complete_cb)) {
+    if (!tuh_msc_read_toc(dev_addr, cbw->lun, readBuffer, 1, 0, dev->rawImage.nb_track - 1, read_toc_complete_cb)) {
         LOG_SATA("Got error with toc read\n");
         cd_probe_failed(dev_addr);
         return false;
@@ -298,8 +324,9 @@ static bool mode_sense_complete_cb(uint8_t dev_addr, msc_cbw_t const* cbw, msc_c
     if ((capabilties_buffer[block_descriptor_length + 6] & 0x8) == 0) dev->canBeEjected = false;
     LOG_SATA("Can Load %d, Can Eject %d %d\n", dev->canBeLoaded, dev->canBeEjected);
   }
-  dev->state = CONFIGURED;
-  if (dev->cdReadyKnown && dev->cdLastReady && !dev->cdProbePending && !dev->cdMediaReady) {
+  if (dev->state < MOUNTED) dev->state = CONFIGURED;
+  if (dev->state == MOUNTED && dev->cdReadyKnown && dev->cdLastReady &&
+      !dev->cdProbePending && !dev->cdMediaReady) {
     CDROM_Inquiry(dev_addr, dev->lun);
   }
   return true;
@@ -328,6 +355,8 @@ bool CDROM_Inquiry(uint8_t dev_addr, uint8_t lun) {
 
   device_s *dev = getDevice(dev_addr);
   if (dev == NULL) return false;
+  if (dev->cdProbePending || dev->cdMediaReady) return true;
+  if (dev->state < MOUNTED) return false;
   if (tuh_msc_get_block_size(dev_addr, lun) == 0) {
     cd_probe_failed(dev_addr);
     return false;
@@ -342,6 +371,10 @@ bool CDROM_Inquiry(uint8_t dev_addr, uint8_t lun) {
   dev->rawImage.lun = dev->lun;
   // Get capacity of device
   dev->rawImage.hasOnlyAudio = true;
+  dev->rawImage.nb_track = 0;
+  dev->rawImage.first_track = 0;
+  dev->rawImage.last_track = 0;
+  memset(dev->rawImage.tracks, 0, sizeof(dev->rawImage.tracks));
   dev->rawImage.nb_block = tuh_msc_get_block_count(dev_addr, lun);
   dev->rawImage.block_size = tuh_msc_get_block_size(dev_addr, lun);
   dev->rawImage.block_size_read = dev->rawImage.block_size;

@@ -79,6 +79,7 @@
 extern void _3DO_init();
 extern void set3doCDReady(uint8_t dev_addr, bool on);
 extern void set3doDriveMounted(uint8_t dev_addr, bool on);
+extern bool isUSBMenuReady(void);
 extern void set3doDriveReady();
 extern void set3doDriveError();
 

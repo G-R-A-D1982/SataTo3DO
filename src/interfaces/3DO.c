@@ -177,50 +177,100 @@ static bool ledState = false;
 static bool canHandleReset = false;
 static volatile bool mediaPlaylistAdvanceRequested = false;
 static volatile bool mediaRestartBootRequested = false;
+static volatile bool mediaCDSelectionRequested = false;
+static volatile bool usbBootIsoWasLoaded = false;
+
+typedef enum {
+  MEDIA_SOURCE_NONE,
+  MEDIA_SOURCE_BOOT_MENU,
+  MEDIA_SOURCE_USB,
+  MEDIA_SOURCE_CD
+} media_source_t;
+
+static volatile media_source_t activeMediaSource = MEDIA_SOURCE_NONE;
 
 static int pitch = 0;
 
 static uint8_t errorCode = POWER_OR_RESET_OCCURED;
 static uint8_t status = TRAY_IN | CHECK_ERROR | DISC_RDY;
 
+static device_s *getCDDrive(void) {
+  for (int i = 0; i < CFG_TUH_DEVICE_MAX; i++) {
+    device_s *dev = getDeviceIndex(i);
+    if (dev->dev_addr != 0xFF && dev->type == CD_TYPE) return dev;
+  }
+  return NULL;
+}
+
+static device_s *getUSBDrive(void) {
+  for (int i = 0; i < CFG_TUH_DEVICE_MAX; i++) {
+    device_s *dev = getDeviceIndex(i);
+    if (dev->dev_addr != 0xFF && dev->type == MSC_TYPE) return dev;
+  }
+  return NULL;
+}
+
 void close_tray(bool close) {
   device_s *dev = NULL;
-  bool has_cd = false;
-  for (int i = 0; i<CFG_TUH_DEVICE_MAX; i++) {
-    device_s *curdev = getDeviceIndex(i);
-    if (curdev->type == CD_TYPE) {
-      has_cd = true;
+  bool cd_already_closed = false;
+  device_s *active_dev = currentImage.dev_addr == 0xFF
+      ? NULL : getDevice(currentImage.dev_addr);
+  device_s *cd_dev = getCDDrive();
+  bool const active_cd = activeMediaSource == MEDIA_SOURCE_CD ||
+      (active_dev != NULL && active_dev->type == CD_TYPE);
+  bool const boot_menu_active = activeMediaSource == MEDIA_SOURCE_BOOT_MENU ||
+      (usbBootIsoWasLoaded && onBootIso);
+  bool const select_cd = cd_dev != NULL &&
+      (active_cd || boot_menu_active);
+  bool const use_cd = select_cd ||
+      (cd_dev != NULL && cd_dev->tray_open &&
+       activeMediaSource != MEDIA_SOURCE_USB);
+
+  if (activeMediaSource == MEDIA_SOURCE_USB) {
+    dev = active_dev != NULL && active_dev->type == MSC_TYPE
+        ? active_dev : getUSBDrive();
+  } else if (use_cd) {
+    dev = cd_dev;
+    if (close) {
+      mediaCDSelectionRequested = true;
+      cd_already_closed = !cd_dev->tray_open;
+    } else {
+      mediaCDSelectionRequested = false;
     }
+  } else {
+    dev = active_dev;
+    mediaCDSelectionRequested = false;
   }
-  LOG_SATA("Ask to eject %d has_cd %d\n", close, has_cd);
-  //By default eject currentImage device
-  if (currentImage.dev_addr != 0xFF) dev = getDevice(currentImage.dev_addr);
-  //In case there is no currentImage, we might have an invalid CD
-  if ((currentImage.dev_addr == 0xFF) && (has_cd)) {
-    for (int i = 0; i<CFG_TUH_DEVICE_MAX; i++) {
-      device_s *curdev = getDeviceIndex(i);
-      if (curdev->type == CD_TYPE) {
-        dev = curdev;
-        break;
-      }
-    }
-  }
+  LOG_SATA("Ask to eject %d use_cd %d\n", close, use_cd);
+
   if (dev != NULL) {
     LOG_SATA("request Eject on dev %d, type %s\n", dev->dev_addr, (dev->type==CD_TYPE)?"CD":"USB");
-    if (!USBDriveEject(dev->dev_addr, !close)) {
+    if (!cd_already_closed && !USBDriveEject(dev->dev_addr, !close)) {
       LOG_SATA("Can not eject/inject\n");
+      mediaCDSelectionRequested = false;
       return;
     }
     mediaPlaylistAdvanceRequested =
+        !close && activeMediaSource == MEDIA_SOURCE_USB &&
         dev->type == MSC_TYPE && getPlaylistEntries() > 0 &&
         !playlistIsFinished();
     mediaRestartBootRequested =
-        dev->type == MSC_TYPE && playlistIsFinished();
+        !close && activeMediaSource == MEDIA_SOURCE_USB &&
+        dev->type == MSC_TYPE &&
+        (playlistIsFinished() || getPlaylistEntries() == 0);
   } else {
     mediaPlaylistAdvanceRequested = false;
     mediaRestartBootRequested = false;
+    mediaCDSelectionRequested = false;
+  }
+  if (cd_already_closed && cd_dev != NULL && !cd_dev->cdMediaReady) {
+    USB_ProbeCDs();
   }
   mediaInterrupt();
+}
+
+bool isUSBMenuReady(void) {
+  return usbBootIsoWasLoaded;
 }
 
 void wait_out_of_reset() {
@@ -234,6 +284,11 @@ void wait_out_of_reset() {
 }
 
 void set3doCDReady(uint8_t dev_addr, bool on) {
+  device_s *dev = getDevice(dev_addr);
+  if (dev != NULL && dev->type == CD_TYPE) {
+    if (dev->tray_open) status &= ~TRAY_IN;
+    else status |= TRAY_IN;
+  }
   if (on && (currentImage.dev_addr == dev_addr)) {
     errorOnDisk = 0;
     switch(currentImage.format) {
@@ -270,6 +325,9 @@ void set3doCDReady(uint8_t dev_addr, bool on) {
 
 void set3doDriveMounted(uint8_t dev_addr, bool on) {
   device_s *dev = getDevice(dev_addr);
+  if (!on && dev != NULL && dev->type == MSC_TYPE) {
+    usbBootIsoWasLoaded = false;
+  }
   if ((currentImage.dev_addr == dev_addr) && (!on)) {
     LOG_SATA("set3doDriveMounted %d\n", on);
     if (currentImage.curDir != NULL) free(currentImage.curDir);
@@ -666,6 +724,7 @@ void mediaInterrupt(void) {
 void handleMediaInterrupt() {
   if (!hasMediaInterrupt && !mediaSearchActive) return;
   if (!mediaSearchActive && !mediaPlaylistAdvanceRequested && !mediaRestartBootRequested &&
+      !mediaCDSelectionRequested &&
       currentImage.dev_addr != 0xFF) {
     device_s *active_dev = getDevice(currentImage.dev_addr);
     if (active_dev != NULL && active_dev->type == MSC_TYPE) {
@@ -675,7 +734,9 @@ void handleMediaInterrupt() {
     }
   }
   if (!mediaSearchActive) {
-    if ((status & DISC_PRESENT) && !canHandleReset) {
+    if ((status & DISC_PRESENT) && !canHandleReset &&
+        !mediaCDSelectionRequested && !mediaPlaylistAdvanceRequested &&
+        !mediaRestartBootRequested) {
       gpio_put(LED, ledState);
       ledState = !ledState;
       return;
@@ -685,7 +746,8 @@ void handleMediaInterrupt() {
     mediaFallbackPrepared = false;
     cdSpinupWaitActive = false;
     cdSpinupWaitExpired = false;
-    if (!mediaPlaylistAdvanceRequested && !mediaRestartBootRequested &&
+    if (mediaCDSelectionRequested &&
+        !mediaPlaylistAdvanceRequested && !mediaRestartBootRequested &&
         hasClosedCD()) {
       cdSpinupDeadline = make_timeout_time_ms(CD_SPINUP_WAIT_MS);
       cdSpinupWaitActive = true;
@@ -706,21 +768,37 @@ void handleMediaInterrupt() {
   hasMediaInterrupt = false;
 
   bool cdProbePending = false;
+  bool cdNoMediumClosed = false;
+  bool cdMediaReady = false;
+  bool cdTrayOpen = false;
   for (int i = 0; i < CFG_TUH_DEVICE_MAX; i++) {
     device_s *dev = getDeviceIndex(i);
     if (dev->dev_addr != 0xFF && dev->type == CD_TYPE) {
-      cdProbePending |= dev->cdProbePending || dev->cdTrayStatePending ||
-          dev->cdEjectPending || dev->tray_open;
+      cdProbePending |= dev->cdMediaCheckRequested || dev->cdCapabilitiesPending ||
+          dev->cdProbePending || dev->cdTrayStatePending ||
+          dev->cdEjectPending || dev->cdTrayCommandPending ||
+          dev->state == EJECTING;
+      cdNoMediumClosed |= dev->cdNoMediumClosed && !dev->tray_open;
+      cdMediaReady |= dev->cdMediaReady;
+      cdTrayOpen |= dev->tray_open;
     }
   }
-  if (cdProbePending && !mediaPlaylistAdvanceRequested && !mediaRestartBootRequested) {
+  if (cdProbePending &&
+      (mediaCDSelectionRequested || activeMediaSource == MEDIA_SOURCE_CD) &&
+      !mediaPlaylistAdvanceRequested && !mediaRestartBootRequested) {
     gpio_put(CDMDCHG, 1);
     return;
   }
+  if (mediaCDSelectionRequested && cdTrayOpen) {
+    mediaCDSelectionRequested = false;
+  }
 
   bool const cdClosed = hasClosedCD();
-  if (cdClosed && !mediaPlaylistAdvanceRequested &&
-      !mediaRestartBootRequested && !cdSpinupWaitExpired) {
+  if (cdClosed &&
+      (mediaCDSelectionRequested || activeMediaSource == MEDIA_SOURCE_CD) &&
+      !mediaPlaylistAdvanceRequested &&
+      !mediaRestartBootRequested && !cdNoMediumClosed &&
+      !cdMediaReady && !cdSpinupWaitExpired) {
     if (!cdSpinupWaitActive) {
       cdSpinupDeadline = make_timeout_time_ms(CD_SPINUP_WAIT_MS);
       cdSpinupWaitActive = true;
@@ -730,13 +808,17 @@ void handleMediaInterrupt() {
       return;
     }
     cdSpinupWaitExpired = true;
-  } else if (!cdClosed || mediaPlaylistAdvanceRequested ||
-             mediaRestartBootRequested) {
+  } else if ((!mediaCDSelectionRequested &&
+              activeMediaSource != MEDIA_SOURCE_CD) ||
+             !cdClosed || mediaPlaylistAdvanceRequested ||
+             mediaRestartBootRequested || cdNoMediumClosed) {
     cdSpinupWaitActive = false;
   }
   cdSpinupWaitActive = false;
 
-  if (!mediaPlaylistAdvanceRequested && !mediaRestartBootRequested) {
+  if ((mediaCDSelectionRequested || activeMediaSource == MEDIA_SOURCE_CD) &&
+      !mediaPlaylistAdvanceRequested &&
+      !mediaRestartBootRequested) {
     for (int i = 0; i < CFG_TUH_DEVICE_MAX; i++) {
       device_s *dev = getDeviceIndex(i);
       if (dev->dev_addr == 0xFF || dev->type != CD_TYPE || !dev->cdMediaReady) continue;
@@ -746,18 +828,35 @@ void handleMediaInterrupt() {
       memcpy(&currentImage, &dev->rawImage, sizeof(cd_s));
       currentImage.dev_addr = dev->dev_addr;
       currentImage.lun = dev->lun;
+      clearPlaylist();
+      mediaPlaylistAdvanceRequested = false;
+      mediaRestartBootRequested = false;
+      activeMediaSource = MEDIA_SOURCE_CD;
       dev->state = MOUNTED;
       set3doCDReady(dev->dev_addr, true);
       set3doDriveMounted(dev->dev_addr, true);
       mediaSearchActive = false;
       mediaFallbackPrepared = false;
+      mediaCDSelectionRequested = false;
       gpio_put(CDMDCHG, 1);
       return;
     }
   }
 
+  if (activeMediaSource == MEDIA_SOURCE_CD &&
+      !mediaPlaylistAdvanceRequested && !mediaRestartBootRequested) {
+    mediaSearchActive = false;
+    mediaFallbackPrepared = false;
+    mediaCDSelectionRequested = false;
+    gpio_put(CDMDCHG, 1);
+    return;
+  }
+
   if (!mediaFallbackPrepared) {
     if (mediaRestartBootRequested) {
+      clearPlaylist();
+    }
+    if (mediaCDSelectionRequested) {
       clearPlaylist();
     }
     if (getPlaylistEntries() == 0) {
@@ -776,6 +875,7 @@ void handleMediaInterrupt() {
       }
     }
     mediaFallbackPrepared = true;
+    mediaCDSelectionRequested = false;
   }
 
   if (mediaRequestedDevice != 0xFF) {
@@ -784,6 +884,11 @@ void handleMediaInterrupt() {
       return;
     }
     if (currentImage.dev_addr == mediaRequestedDevice) {
+      if (onBootIso && !usbBootIsoWasLoaded) {
+        usbBootIsoWasLoaded = true;
+      }
+      activeMediaSource = onBootIso
+          ? MEDIA_SOURCE_BOOT_MENU : MEDIA_SOURCE_USB;
       mediaSearchActive = false;
       mediaFallbackPrepared = false;
       mediaPlaylistAdvanceRequested = false;
@@ -1261,15 +1366,18 @@ what's your reply to 0x83?
         data_in[i] = GET_BUS(get3doData());
       }
       LOG_SATA("LAUNCH_PLAYLIST\n");
-      mediaPlaylistAdvanceRequested =
-          getPlaylistEntries() > 0 && !playlistIsFinished();
-      mediaRestartBootRequested = playlistIsFinished();
+      if (activeMediaSource != MEDIA_SOURCE_CD) {
+        mediaPlaylistAdvanceRequested =
+            getPlaylistEntries() > 0 && !playlistIsFinished();
+        mediaRestartBootRequested = playlistIsFinished();
+        mediaCDSelectionRequested = false;
+        mediaInterrupt();
+      }
       //Initiate an media change error
       status |= CHECK_ERROR;
       buffer[index++] = LAUNCH_PLAYLIST;
       buffer[index++] = status;
       sendAnswer(buffer, index, CHAN_WRITE_STATUS);
-      mediaInterrupt();
       break;
     case GET_TOC_LIST:
       for (int i=0; i<6; i++) {
@@ -1489,10 +1597,12 @@ void core1_entry() {
           ejectState = ejectCurrent;
           //Eject button pressed, toggle tray position
           if (!ejectCurrent) {
-            device_s *active_dev = currentImage.dev_addr == 0xFF
-                ? NULL : getDevice(currentImage.dev_addr);
-            bool close = active_dev != NULL && active_dev->type == CD_TYPE
-                ? active_dev->tray_open : (status & TRAY_IN) == 0;
+            device_s *cd_dev = getCDDrive();
+            bool const use_cd = cd_dev != NULL &&
+                (activeMediaSource == MEDIA_SOURCE_CD ||
+                 activeMediaSource == MEDIA_SOURCE_BOOT_MENU ||
+                 (activeMediaSource == MEDIA_SOURCE_NONE && usbBootIsoWasLoaded));
+            bool close = use_cd ? cd_dev->tray_open : false;
             close_tray(close);
           }
           debounceEject = false;

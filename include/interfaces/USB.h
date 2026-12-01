@@ -31,6 +31,7 @@ typedef struct {
   bool isFatFs;
   bool useable;
   volatile bool cdProbePending;
+  volatile bool cdMediaCheckRequested;
   volatile bool cdTrayStatePending;
   volatile bool cdMediaReady;
   volatile bool cdCapabilitiesPending;
@@ -38,6 +39,8 @@ typedef struct {
   bool cdReadyKnown;
   bool cdLastReady;
   volatile bool cdEjectPending;
+  volatile bool cdTrayCommandPending;
+  volatile bool cdNoMediumClosed;
   device_type_t type;
   usb_state_t state;
   bool tray_open;
@@ -61,6 +64,7 @@ extern bool usb_cmd_on_going;
 
 extern void USB_Host_init();
 extern void USB_Host_loop();
+extern void USB_ProbeCDs();
 extern void USB_reset(void);
 
 extern device_s* getDevice(uint8_t dev_addr);

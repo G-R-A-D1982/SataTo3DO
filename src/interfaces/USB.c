@@ -15,6 +15,7 @@ static scsi_inquiry_resp_t inquiry_resp;
 static bool inquiry_complete_cb(uint8_t dev_addr, msc_cbw_t const* cbw, msc_csw_t const* csw);
 static scsi_sense_fixed_resp_t cd_sense_response[CFG_TUH_DEVICE_MAX];
 static bool cd_sense_complete_cb(uint8_t dev_addr, msc_cbw_t const* cbw, msc_csw_t const* csw);
+void tryCheckForMedia(device_s *dev);
 
 static device_s devices[CFG_TUH_DEVICE_MAX] = {0};
 
@@ -46,6 +47,7 @@ void USB_Host_init() {
       devices[i].canBeLoaded = false;
       devices[i].canBeEjected = false;
       devices[i].cdProbePending = false;
+      devices[i].cdMediaCheckRequested = false;
       devices[i].cdTrayStatePending = false;
       devices[i].cdMediaReady = false;
       devices[i].cdCapabilitiesPending = false;
@@ -53,6 +55,8 @@ void USB_Host_init() {
       devices[i].cdReadyKnown = false;
       devices[i].cdLastReady = false;
       devices[i].cdEjectPending = false;
+      devices[i].cdTrayCommandPending = false;
+      devices[i].cdNoMediumClosed = false;
       devices[i].state = DETACHED;
       devices[i].type = UNKNOWN_TYPE;
       devices[i].tray_open = false;
@@ -96,6 +100,13 @@ void USB_Host_loop()
   for (int i =0; i<CFG_TUH_DEVICE_MAX; i++) {
     device_s *dev = getDeviceIndex(i);
     if (dev->dev_addr == 0xFF) continue;
+    if (dev->cdMediaCheckRequested && !usb_cmd_on_going) {
+      dev->cdMediaCheckRequested = false;
+      if (!checkForMedia(dev->dev_addr, dev->lun)) {
+        tryCheckForMedia(dev);
+      }
+      continue;
+    }
     switch (dev->type) {
       case CD_TYPE:
         ret = CDROM_Host_loop(dev);
@@ -106,7 +117,7 @@ void USB_Host_loop()
       default:
         ret = Default_Host_loop(dev);
       }
-      if (!ret) {
+      if (!ret && !usb_cmd_on_going) {
         if(dev->state==INQUIRY) {
           dev->state = ATTACHED;
           tuh_msc_inquiry(dev->dev_addr, 0, &inquiry_resp, inquiry_complete_cb);
@@ -185,20 +196,39 @@ static bool inquiry_complete_cb(uint8_t dev_addr, msc_cbw_t const* cbw, msc_csw_
     deviceCnt++;
     dev->type = MSC_TYPE;
   }
-  checkForMedia(dev_addr, dev->lun);
+  if (dev->type == MSC_TYPE ||
+      (dev->type == CD_TYPE && isUSBMenuReady() &&
+       !dev->tray_open && !dev->cdNoMediumClosed)) {
+    if (!checkForMedia(dev_addr, dev->lun)) {
+      tryCheckForMedia(dev);
+    }
+  }
 
   return true;
 }
 
 int64_t alarm_callback(alarm_id_t id, void *user_data) {
     device_s *dev = (device_s *)user_data;
-    checkForMedia(dev->dev_addr, dev->lun);
+    if (dev != NULL && dev->dev_addr != 0xFF &&
+        (dev->type == MSC_TYPE ||
+         (dev->type == CD_TYPE && isUSBMenuReady() && !dev->tray_open &&
+          !dev->cdNoMediumClosed))) {
+      checkForMedia(dev->dev_addr, dev->lun);
+    }
     // Can return a value here in us to fire in the future
     return 0;
 }
 
 void tryCheckForMedia(device_s *dev) {
   add_alarm_in_ms(500, alarm_callback, (void*)dev, false);
+}
+
+void USB_ProbeCDs(void) {
+  for (int i = 0; i < CFG_TUH_DEVICE_MAX; i++) {
+    device_s *dev = getDeviceIndex(i);
+    if (dev->dev_addr != 0xFF && dev->type == CD_TYPE)
+      dev->cdMediaCheckRequested = true;
+  }
 }
 
 static bool cd_sense_complete_cb(uint8_t dev_addr, msc_cbw_t const* cbw, msc_csw_t const* csw) {
@@ -212,20 +242,28 @@ static bool cd_sense_complete_cb(uint8_t dev_addr, msc_cbw_t const* cbw, msc_csw
   bool const no_medium = csw->status == MSC_CSW_STATUS_GOOD &&
       ((sense->response_code & 0x7F) == 0x70 || (sense->response_code & 0x7F) == 0x71) &&
       sense->sense_key == SCSI_SENSE_NOT_READY && sense->add_sense_code == 0x3A;
+  bool const becoming_ready = csw->status == MSC_CSW_STATUS_GOOD &&
+      ((sense->response_code & 0x7F) == 0x70 || (sense->response_code & 0x7F) == 0x71) &&
+      sense->sense_key == SCSI_SENSE_NOT_READY && sense->add_sense_code == 0x04;
+  bool const tray_probe_was_pending = dev->cdTrayStatePending;
   if (no_medium) {
     dev->cdProbePending = false;
     dev->cdMediaReady = false;
   }
   bool const tray_open = no_medium && sense->add_sense_qualifier == 0x02;
+  dev->cdNoMediumClosed = no_medium && !tray_open;
   bool const eject_pending = dev->cdEjectPending;
   bool const tray_state_changed = dev->tray_open != tray_open;
   dev->tray_open = tray_open;
+  set3doCDReady(dev_addr, false);
   dev->cdEjectPending = false;
   dev->cdTrayStatePending = false;
-  if ((tray_state_changed && !(eject_pending && tray_open)) ||
+  if (tray_probe_was_pending ||
+      (tray_state_changed && !(eject_pending && tray_open)) ||
       (eject_pending && !tray_open)) {
     mediaInterrupt();
   }
+  if (becoming_ready && !tray_open) tryCheckForMedia(dev);
   return true;
 }
 
@@ -252,18 +290,14 @@ void tuh_msc_ready_cb(uint8_t dev_addr, bool ready) {
     } else {
       dev->cdEjectPending = false;
       dev->cdTrayStatePending = false;
+      dev->cdNoMediumClosed = false;
       dev->tray_open = false;
       if (!dev->cdCapabilitiesChecked && CDROM_ready(dev_addr, true)) {
         return;
       }
-      if (!dev->cdProbePending && !dev->cdMediaReady) {
-        CDROM_Inquiry(dev_addr, dev->lun);
-      }
     }
-  }
-  if (!ready) {
+  } else if (!ready && dev->type == MSC_TYPE) {
     tryCheckForMedia(dev);
-    //Voir pour executer le check for media tous les 300 ms au plus rapide
   }
 }
 
@@ -369,7 +403,9 @@ void tuh_msc_mount_cb(uint8_t dev_addr)
   dev->state = MOUNTED;
 
   if (dev->type == CD_TYPE) {
-    CDROM_Inquiry(dev_addr, dev->lun);
+    if (isUSBMenuReady() && !dev->tray_open && !dev->cdNoMediumClosed) {
+      CDROM_Inquiry(dev_addr, dev->lun);
+    }
   }
   if (dev->type == MSC_TYPE) {
     MSC_Inquiry(dev_addr, dev->lun);
@@ -405,6 +441,7 @@ void tuh_msc_umount_cb(uint8_t dev_addr)
   dev->canBeLoaded = false;
   dev->canBeEjected = false;
   dev->cdProbePending = false;
+  dev->cdMediaCheckRequested = false;
   dev->cdTrayStatePending = false;
   dev->cdMediaReady = false;
   dev->cdCapabilitiesPending = false;
@@ -412,6 +449,8 @@ void tuh_msc_umount_cb(uint8_t dev_addr)
   dev->cdReadyKnown = false;
   dev->cdLastReady = false;
   dev->cdEjectPending = false;
+  dev->cdTrayCommandPending = false;
+  dev->cdNoMediumClosed = false;
   dev->state = DETACHED;
   dev->type = UNKNOWN_TYPE;
   deviceCnt--;
